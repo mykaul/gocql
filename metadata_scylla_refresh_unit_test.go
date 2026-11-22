@@ -112,3 +112,27 @@ func TestRefreshTableSchemaIgnoresStaleEmptyResult(t *testing.T) {
 	requireTablets(t, s, map[string]bool{"ks1.t1": true, "ks1.t2": true, "ks2.t3": true})
 	requireNoMarker(t, s, "t1")
 }
+
+// A table refresh records itself only while a full refresh is in flight, so
+// the history stays bounded.
+func TestRefreshTableSchemaRecordsOnlyDuringFullRefresh(t *testing.T) {
+	t.Parallel()
+
+	s, _ := refreshAllSchemaSession(t)
+	refreshed := func() map[string]uint64 {
+		ks, _ := s.metadataDescriber.metadata.keyspaceMetadata.getKeyspace("ks1")
+		return ks.tablesRefreshed
+	}
+
+	s.metadataDescriber.fullRefreshes.Add(1) // a full refresh is running
+	refreshTableSchemaNow(t, s, "t1")
+	if _, ok := refreshed()["t1"]; !ok {
+		t.Fatalf("refresh during a full refresh was not recorded: %v", refreshed())
+	}
+
+	s.metadataDescriber.fullRefreshes.Add(-1)
+	refreshTableSchemaNow(t, s, "t1")
+	if got := refreshed(); got != nil {
+		t.Fatalf("history kept with no full refresh in flight: %v", got)
+	}
+}

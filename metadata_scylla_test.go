@@ -624,7 +624,7 @@ func TestCowKeyspaceMetadataMapReplaceKeyspaceOnEmptyMap(t *testing.T) {
 	m := &cowKeyspaceMetadataMap{}
 	replacement := &KeyspaceMetadata{Name: "test_ks"}
 
-	m.replaceKeyspace("test_ks", replacement, 0, 0, 0)
+	m.replaceKeyspace("test_ks", replacement, 0, 0, 0, 0)
 
 	got, found := m.getKeyspace("test_ks")
 	if !found {
@@ -798,11 +798,14 @@ func TestCowKeyspaceMetadataMapReplaceKeyspaceKeepsCreateStmtsAfterCompletedPart
 					want = ""
 				}
 				replacement := &KeyspaceMetadata{Name: "test_ks", CreateStmts: "full describe", createStmtsSeq: replSeq}
-				m.replaceKeyspace("test_ks", replacement, 0, 0, 0)
+				m.replaceKeyspace("test_ks", replacement, 0, 0, 0, 0)
 
 				got, _ := m.getKeyspace("test_ks")
 				if got.CreateStmts != want {
 					t.Fatalf("CreateStmts = %q, want %q", got.CreateStmts, want)
+				}
+				if dirty && got.createStmtsSeq != 10 {
+					t.Fatalf("createStmtsSeq = %d, want 10 (the higher one) so older text cannot replace the clear", got.createStmtsSeq)
 				}
 				switch cat {
 				case "types":
@@ -820,6 +823,29 @@ func TestCowKeyspaceMetadataMapReplaceKeyspaceKeepsCreateStmtsAfterCompletedPart
 				}
 			})
 		}
+	}
+}
+
+// With no category preserved, a full refresh whose DESCRIBE predates the current
+// text (a table clear, or a refetch after an ALTER) must not publish its older
+// text: it is dropped, keeping the higher seq, so GetKeyspace refetches it.
+func TestCowKeyspaceMetadataMapReplaceKeyspaceKeepsNewerClear(t *testing.T) {
+	t.Parallel()
+	for _, current := range []string{"", "refetched after ALTER"} {
+		m := &cowKeyspaceMetadataMap{}
+		m.set("test_ks", &KeyspaceMetadata{Name: "test_ks", CreateStmts: current, createStmtsSeq: 10, hasServerDescribe: true})
+		m.replaceKeyspace("test_ks", &KeyspaceMetadata{Name: "test_ks", CreateStmts: "pre-ALTER describe", createStmtsSeq: 5, hasServerDescribe: true}, 0, 0, 0, 0)
+		got, _ := m.getKeyspace("test_ks")
+		if got.CreateStmts != "" || got.createStmtsSeq != 10 || !got.hasServerDescribe {
+			t.Errorf("current %q: got CreateStmts=%q seq=%d hasServerDescribe=%v, want \"\", 10, true", current, got.CreateStmts, got.createStmtsSeq, got.hasServerDescribe)
+		}
+	}
+	// A newer full refresh still publishes its own text.
+	m := &cowKeyspaceMetadataMap{}
+	m.set("test_ks", &KeyspaceMetadata{Name: "test_ks", CreateStmts: "old", createStmtsSeq: 5, hasServerDescribe: true})
+	m.replaceKeyspace("test_ks", &KeyspaceMetadata{Name: "test_ks", CreateStmts: "full describe", createStmtsSeq: 10, hasServerDescribe: true}, 0, 0, 0, 0)
+	if got, _ := m.getKeyspace("test_ks"); got.CreateStmts != "full describe" {
+		t.Errorf("newer full refresh: CreateStmts = %q, want %q", got.CreateStmts, "full describe")
 	}
 }
 
@@ -866,5 +892,53 @@ func TestInvalidationGenerationNotReusedAfterKeyspaceRecreate(t *testing.T) {
 	got, _ := m.getKeyspace("ks")
 	if !got.typesInvalidated {
 		t.Fatal("stale partial result must be rejected; dirty flag was cleared")
+	}
+}
+
+func TestCowKeyspaceMetadataMapReplaceKeyspaceInvalidatesNewerTableRefresh(t *testing.T) {
+	t.Parallel()
+
+	m := &cowKeyspaceMetadataMap{}
+	m.replaceKeyspace("test_ks", &KeyspaceMetadata{Name: "test_ks"}, 0, 0, 0, 0)
+	m.updateKeyspace("test_ks", func(ks *KeyspaceMetadata) {
+		ks.tablesRefreshed = map[string]uint64{"old": invalidationGen.Add(1)}
+	})
+	start := invalidationGen.Load() // the full refresh starts its queries here
+	m.updateKeyspace("test_ks", func(ks *KeyspaceMetadata) {
+		ks.tablesRefreshed["new"] = invalidationGen.Add(1) // a table refresh finished during them
+	})
+
+	stale := &KeyspaceMetadata{Name: "test_ks", Tables: map[string]*TableMetadata{"new": {Name: "new"}, "old": {Name: "old"}}}
+	m.replaceKeyspace("test_ks", stale, start, 0, 0, 0)
+
+	got, _ := m.getKeyspace("test_ks")
+	if _, ok := got.tablesInvalidated["new"]; !ok || got.Tables["new"] != nil {
+		t.Fatalf("stale metadata for a table refreshed during the full refresh was published: %v", got.tablesInvalidated)
+	}
+	if _, ok := got.tablesInvalidated["old"]; ok || got.Tables["old"] == nil {
+		t.Fatalf("table refreshed before the full refresh was invalidated: %v", got.tablesInvalidated)
+	}
+	if got.tablesRefreshed != nil {
+		t.Fatalf("full refresh kept refresh records: %v", got.tablesRefreshed)
+	}
+}
+
+func TestCowKeyspaceMetadataMapReplaceKeyspaceKeepsNewerTableInvalidation(t *testing.T) {
+	t.Parallel()
+
+	m := &cowKeyspaceMetadataMap{}
+	m.replaceKeyspace("test_ks", &KeyspaceMetadata{Name: "test_ks"}, 0, 0, 0, 0)
+	m.invalidateTable("test_ks", "old")
+	start := invalidationGen.Load() // the full refresh starts its queries here
+	m.invalidateTable("test_ks", "new")
+
+	m.replaceKeyspace("test_ks", &KeyspaceMetadata{Name: "test_ks"}, start, 0, 0, 0)
+
+	got, _ := m.getKeyspace("test_ks")
+	if _, ok := got.tablesInvalidated["new"]; !ok {
+		t.Fatalf("invalidation after the refresh started was dropped: %v", got.tablesInvalidated)
+	}
+	if _, ok := got.tablesInvalidated["old"]; ok {
+		t.Fatalf("invalidation covered by the refresh was kept: %v", got.tablesInvalidated)
 	}
 }

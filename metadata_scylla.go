@@ -29,11 +29,13 @@ type KeyspaceMetadata struct {
 	Types                     map[string]*TypeMetadata
 	Indexes                   map[string]*IndexMetadata
 	Views                     map[string]*ViewMetadata
-	tablesInvalidated         map[string]struct{}
+	tablesInvalidated         map[string]uint64 // table -> invalidationGen at invalidation
+	tablesRefreshed           map[string]uint64 // table -> invalidationGen after its last table refresh
 	Name                      string
 	StrategyClass             string
 	CreateStmts               string
 	createStmtsSeq            uint64 // fetch order of CreateStmts, from invalidationGen
+	hasServerDescribe         bool   // the server returned DESCRIBE text, so GetKeyspace refetches it when empty
 	DurableWrites             bool
 	typesInvalidated          bool
 	functionsInvalidated      bool
@@ -60,6 +62,7 @@ func (ks *KeyspaceMetadata) Clone() *KeyspaceMetadata {
 		Views:                     maps.Clone(ks.Views),
 		CreateStmts:               ks.CreateStmts,
 		createStmtsSeq:            ks.createStmtsSeq,
+		hasServerDescribe:         ks.hasServerDescribe,
 		typesInvalidated:          ks.typesInvalidated,
 		functionsInvalidated:      ks.functionsInvalidated,
 		aggregatesInvalidated:     ks.aggregatesInvalidated,
@@ -69,6 +72,9 @@ func (ks *KeyspaceMetadata) Clone() *KeyspaceMetadata {
 	}
 	if ks.tablesInvalidated != nil {
 		cloned.tablesInvalidated = maps.Clone(ks.tablesInvalidated)
+	}
+	if ks.tablesRefreshed != nil {
+		cloned.tablesRefreshed = maps.Clone(ks.tablesRefreshed)
 	}
 	return cloned
 }
@@ -90,11 +96,15 @@ func (ks *KeyspaceMetadata) removeTableData(tableName string) {
 }
 
 func (ks *KeyspaceMetadata) invalidateTable(tableName string) {
+	ks.invalidateTableAt(tableName, invalidationGen.Add(1))
+}
+
+func (ks *KeyspaceMetadata) invalidateTableAt(tableName string, gen uint64) {
 	ks.removeTableData(tableName)
 	if ks.tablesInvalidated == nil {
-		ks.tablesInvalidated = make(map[string]struct{})
+		ks.tablesInvalidated = make(map[string]uint64)
 	}
-	ks.tablesInvalidated[tableName] = struct{}{}
+	ks.tablesInvalidated[tableName] = gen
 }
 
 func (ks *KeyspaceMetadata) removeTable(tableName string) {
@@ -439,13 +449,25 @@ func (c *cowKeyspaceMetadataMap) set(keyspaceName string, keyspaceMetadata *Keys
 // replaceKeyspace publishes replacement, carrying forward categories
 // invalidated after the start generations so stale fetched values don't win.
 // It returns the entry it replaced, or nil.
-func (c *cowKeyspaceMetadataMap) replaceKeyspace(keyspaceName string, replacement *KeyspaceMetadata, startTypesGeneration, startFunctionsGeneration, startAggregatesGeneration uint64) *KeyspaceMetadata {
+func (c *cowKeyspaceMetadataMap) replaceKeyspace(keyspaceName string, replacement *KeyspaceMetadata, startTablesGeneration, startTypesGeneration, startFunctionsGeneration, startAggregatesGeneration uint64) *KeyspaceMetadata {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	m := c.get()
 	current := m[keyspaceName]
 	if current != nil {
+		// A table event after the queries started may postdate them; keep it so GetKeyspace refetches the table.
+		for tableName, gen := range current.tablesInvalidated {
+			if gen > startTablesGeneration {
+				replacement.invalidateTableAt(tableName, gen)
+			}
+		}
+		// A table refresh that finished during the queries may be newer than them.
+		for tableName, gen := range current.tablesRefreshed {
+			if gen > startTablesGeneration {
+				replacement.invalidateTableAt(tableName, gen)
+			}
+		}
 		preserved := false
 		if current.typesInvalidationGen > startTypesGeneration {
 			preserved = true
@@ -466,12 +488,18 @@ func (c *cowKeyspaceMetadataMap) replaceKeyspace(keyspaceName string, replacemen
 			replacement.Aggregates = current.Aggregates
 		}
 		// Keep the DESCRIBE fetched later; a still-dirty entry has no matching text.
-		if preserved {
-			if current.needsPartialRefresh() {
-				replacement.CreateStmts, replacement.createStmtsSeq = "", 0
-			} else if current.createStmtsSeq > replacement.createStmtsSeq {
-				replacement.CreateStmts, replacement.createStmtsSeq = current.CreateStmts, current.createStmtsSeq
+		// A clear keeps the higher seq, so older text cannot replace it later.
+		if preserved && current.needsPartialRefresh() {
+			replacement.CreateStmts, replacement.createStmtsSeq = "", max(current.createStmtsSeq, replacement.createStmtsSeq)
+		} else if current.createStmtsSeq > replacement.createStmtsSeq {
+			// A table refresh or refetch ran after this DESCRIBE, so its text may predate an ALTER.
+			// Without preserved categories, drop it rather than keep either text, so GetKeyspace refetches.
+			text := current.CreateStmts
+			if !preserved {
+				text = ""
 			}
+			replacement.CreateStmts, replacement.createStmtsSeq = text, current.createStmtsSeq
+			replacement.hasServerDescribe = replacement.hasServerDescribe || current.hasServerDescribe
 		}
 	}
 
@@ -689,6 +717,8 @@ type metadataDescriber struct {
 	//
 	// Lock ordering: s.mu → cowKeyspaceMetadataMap.mu (never reversed).
 	mu sync.Mutex
+
+	fullRefreshes atomic.Int32 // full keyspace refreshes in flight
 }
 
 // creates a session bound schema describer which will query and cache
@@ -778,14 +808,53 @@ func (s *metadataDescriber) GetKeyspace(keyspaceName string) (*KeyspaceMetadata,
 	metadata, _, err := s.getKeyspaceInternal(keyspaceName)
 	// Invalidated tables (ALTER TABLE, or ALTER TYPE's dependent tables) are
 	// absent from Tables until refetched. Bounded, as tables may keep changing.
+	// A table refresh also clears the DESCRIBE text, refetched once so ToCQL
+	// does not render client-side, which drops Scylla options.
 	const maxTableRefreshAttempts = 3
-	for attempt := 0; err == nil && len(metadata.tablesInvalidated) > 0 && attempt < maxTableRefreshAttempts; attempt++ {
-		if err = s.refreshInvalidatedTables(keyspaceName, metadata, attempt == maxTableRefreshAttempts-1); err != nil {
+	tableAttempts, describeRefetched := 0, false
+	for err == nil {
+		if len(metadata.tablesInvalidated) > 0 && tableAttempts < maxTableRefreshAttempts {
+			tableAttempts++
+			err = s.refreshInvalidatedTables(keyspaceName, metadata, tableAttempts == maxTableRefreshAttempts)
+		} else if len(metadata.tablesInvalidated) == 0 && !describeRefetched && metadata.hasServerDescribe && metadata.CreateStmts == "" {
+			describeRefetched = true
+			err = s.refreshCreateStmts(keyspaceName)
+		} else {
+			break
+		}
+		if err != nil {
 			return nil, err
 		}
 		metadata, _, err = s.getKeyspaceInternal(keyspaceName)
 	}
-	return metadata, err
+	if err != nil {
+		return nil, err
+	}
+	// Tables and ToCQL would silently omit the missing tables.
+	if len(metadata.tablesInvalidated) > 0 {
+		return nil, fmt.Errorf("gocql: keyspace %q: tables kept changing during %d schema refresh attempts", keyspaceName, maxTableRefreshAttempts)
+	}
+	// Text still empty only under churn: ToCQL then renders client-side.
+	return metadata, nil
+}
+
+// refreshCreateStmts refetches the DESCRIBE text that a table refresh cleared.
+func (s *metadataDescriber) refreshCreateStmts(keyspaceName string) error {
+	_, err, _ := s.keyspaceGroup.Do(keyspaceName+"\x00describe", func() (any, error) {
+		seq := invalidationGen.Add(1)
+		text, err := getCreateStatements(s.session, keyspaceName)
+		if err != nil {
+			return nil, err
+		}
+		s.metadata.keyspaceMetadata.updateKeyspace(keyspaceName, func(ks *KeyspaceMetadata) {
+			// A dirty category is refetched with its own text by the partial refresh.
+			if seq > ks.createStmtsSeq && !ks.needsPartialRefresh() {
+				ks.CreateStmts, ks.createStmtsSeq, ks.hasServerDescribe = string(text), seq, len(text) > 0
+			}
+		})
+		return nil, nil
+	})
+	return err
 }
 
 // refreshInvalidatedTables refetches each invalidated table of the snapshot,
@@ -1038,6 +1107,11 @@ func (s *metadataDescriber) refreshAllSchema() error {
 // depend on each other's results. The results are only combined in
 // compileMetadata after all queries complete.
 func (s *metadataDescriber) refreshKeyspaceSchema(keyspaceName string) error {
+	// Counted before the start is taken, so a table refresh that sees no full refresh is older than any start.
+	s.fullRefreshes.Add(1)
+	defer s.fullRefreshes.Add(-1)
+	// Table events after this point are not covered by the queries below.
+	startTablesGeneration := invalidationGen.Load()
 	var (
 		startTypesGeneration      uint64
 		startFunctionsGeneration  uint64
@@ -1122,12 +1196,12 @@ func (s *metadataDescriber) refreshKeyspaceSchema(keyspaceName string) error {
 	}
 
 	compileMetadata(keyspace, tables, columns, functions, aggregates, types, indexes, views, createStmts)
-	keyspace.createStmtsSeq = createStmtsSeq
+	keyspace.createStmtsSeq, keyspace.hasServerDescribe = createStmtsSeq, len(createStmts) > 0
 	keyspace.typesInvalidationGen = startTypesGeneration
 	keyspace.functionsInvalidationGen = startFunctionsGeneration
 	keyspace.aggregatesInvalidationGen = startAggregatesGeneration
 
-	prev := s.metadata.keyspaceMetadata.replaceKeyspace(keyspaceName, keyspace, startTypesGeneration, startFunctionsGeneration, startAggregatesGeneration)
+	prev := s.metadata.keyspaceMetadata.replaceKeyspace(keyspaceName, keyspace, startTablesGeneration, startTypesGeneration, startFunctionsGeneration, startAggregatesGeneration)
 	// The fresh entry drops the invalidation markers, the last trace of a table
 	// whose DROPPED event was missed; evict its tablets now or they leak.
 	if prev != nil {
@@ -1198,7 +1272,13 @@ func (s *metadataDescriber) refreshTableSchema(keyspaceName, tableName string) e
 			}
 			dropped = !isView
 		}
+		// Taken after the queries: DESCRIBE text fetched before or alongside them is older.
+		clearSeq := invalidationGen.Add(1)
 		found, applied := s.metadata.keyspaceMetadata.updateKeyspaceFrom(keyspaceName, expected, func(ks *KeyspaceMetadata) {
+			// The DESCRIBE text no longer matches Tables; GetKeyspace refetches it.
+			if clearSeq > ks.createStmtsSeq {
+				ks.CreateStmts, ks.createStmtsSeq = "", clearSeq
+			}
 			if len(tables) == 0 {
 				ks.removeTable(tableName)
 			} else {
@@ -1206,6 +1286,15 @@ func (s *metadataDescriber) refreshTableSchema(keyspaceName, tableName string) e
 				if ks.tablesInvalidated != nil {
 					delete(ks.tablesInvalidated, tableName)
 				}
+			}
+			// Only an in-flight full refresh needs the record; drop the history otherwise.
+			if s.fullRefreshes.Load() == 0 {
+				ks.tablesRefreshed = nil
+			} else {
+				if ks.tablesRefreshed == nil {
+					ks.tablesRefreshed = make(map[string]uint64)
+				}
+				ks.tablesRefreshed[tableName] = clearSeq
 			}
 		})
 		if !found {
@@ -1353,9 +1442,9 @@ func (s *metadataDescriber) refreshPartialKeyspaceSchema(keyspaceName string, sn
 		if changed {
 			if ks.needsPartialRefresh() {
 				// The fetched text can't match a category still dirty.
-				ks.CreateStmts, ks.createStmtsSeq = "", 0
+				ks.CreateStmts, ks.createStmtsSeq = "", max(ks.createStmtsSeq, createStmtsSeq)
 			} else if createStmtsSeq > ks.createStmtsSeq {
-				ks.CreateStmts, ks.createStmtsSeq = string(createStmts), createStmtsSeq
+				ks.CreateStmts, ks.createStmtsSeq, ks.hasServerDescribe = string(createStmts), createStmtsSeq, len(createStmts) > 0
 			}
 		}
 	})
